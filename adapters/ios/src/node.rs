@@ -30,7 +30,10 @@ use std::rc::{Rc, Weak};
 use crate::{
     context::Context,
     filters::{filter, filter_for_is_accessibility_element},
-    util::{UIAccessibilityExpandedStatus, to_cg_rect, to_screen_rect, toggle_button_trait},
+    util::{
+        UIAccessibilityExpandedStatus, text_entry_traits, to_cg_rect, to_screen_rect,
+        toggle_button_trait,
+    },
 };
 
 #[derive(Debug, PartialEq)]
@@ -138,6 +141,7 @@ impl NodeWrapper<'_> {
             Role::Heading => unsafe { UIAccessibilityTraitHeader },
             Role::Slider | Role::SpinButton => unsafe { UIAccessibilityTraitAdjustable },
             Role::SearchInput => unsafe { UIAccessibilityTraitSearchField },
+            _ if self.0.is_text_input() => text_entry_traits(self.0.is_multiline()),
             _ => unsafe { UIAccessibilityTraitNone },
         };
 

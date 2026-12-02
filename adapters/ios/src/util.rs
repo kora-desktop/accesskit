@@ -108,3 +108,33 @@ pub(crate) fn announcement_priority_low() -> Option<&'static UIAccessibilityPrio
 pub(crate) fn announcement_priority_key() -> Option<&'static NSAttributedStringKey> {
     resolve_nsstring_const(c"UIAccessibilitySpeechAttributeAnnouncementPriority".as_ptr())
 }
+
+/// The traits UIKit gives its own text field, or text view for `multiline`, so VoiceOver says
+/// "text field" and offers editing. The text entry traits are private; UIKit's accessibility
+/// bundle sets them on its controls once it has loaded, so an empty answer is not kept.
+pub(crate) fn text_entry_traits(multiline: bool) -> UIAccessibilityTraits {
+    static FIELD: OnceLock<UIAccessibilityTraits> = OnceLock::new();
+    static AREA: OnceLock<UIAccessibilityTraits> = OnceLock::new();
+    let (cell, name) = if multiline {
+        (&AREA, "UITextView")
+    } else {
+        (&FIELD, "UITextField")
+    };
+    if let Some(traits) = cell.get() {
+        return *traits;
+    }
+    let Some(class) = objc2::runtime::AnyClass::get(name) else {
+        return 0;
+    };
+    // SAFETY: plain UIKit initialiser and getter, called on the main thread like every
+    // accessibility query.
+    let traits: UIAccessibilityTraits = unsafe {
+        let control: objc2::rc::Retained<objc2::runtime::AnyObject> =
+            objc2::msg_send_id![class, new];
+        objc2::msg_send![&control, accessibilityTraits]
+    };
+    if traits != 0 {
+        let _ = cell.set(traits);
+    }
+    traits
+}
