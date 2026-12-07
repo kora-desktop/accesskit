@@ -17,14 +17,20 @@ default-target = "aarch64-apple-ios"
 [dependencies]
 accesskit = { version = "0.25.2", path = "../../accesskit" }
 accesskit_consumer = { version = "0.39.2", path = "../../accesskit_consumer" }
+block2 = "0.5.1"
 hashbrown.workspace = true
 objc2 = "0.5.1"
 objc2-foundation = { version = "0.2.0", features = [
+    "block2",
     "NSArray",
     "NSAttributedString",
+    "NSDate",
     "NSDictionary",
     "NSNotification",
+    "NSObjCRuntime",
+    "NSRunLoop",
     "NSString",
+    "NSTimer",
     "NSValue",
     "NSThread",
 ] }
