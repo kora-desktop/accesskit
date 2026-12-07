@@ -194,6 +194,42 @@ impl NodeWrapper<'_> {
     fn identifier(&self) -> Option<&str> {
         self.0.html_id().or_else(|| self.0.author_id())
     }
+
+    /// Whether VoiceOver reads this node differently from `old`, the same
+    /// node before an update. Where it is on screen and what it holds are
+    /// left to the caller.
+    pub(crate) fn reads_differently(&self, old: &NodeWrapper) -> bool {
+        self.label() != old.label()
+            || self.hint() != old.hint()
+            || self.value() != old.value()
+            || self.traits() != old.traits()
+            || self.container_type() != old.container_type()
+            || self.identifier() != old.identifier()
+            || self.can_be_focused() != old.can_be_focused()
+            || self.0.data().is_expanded() != old.0.data().is_expanded()
+    }
+
+    /// Where a scroll view stands, as UIScrollView says it after a
+    /// three-finger scroll: "Page 2 of 5".
+    pub(crate) fn scroll_status(&self) -> Option<String> {
+        let node = self.0;
+        let bounds = node.raw_bounds()?;
+        let (position, min, max, extent) = match (node.scroll_y(), node.scroll_y_max()) {
+            (Some(y), Some(max)) => (y, node.scroll_y_min().unwrap_or(0.0), max, bounds.height()),
+            _ => (
+                node.scroll_x()?,
+                node.scroll_x_min().unwrap_or(0.0),
+                node.scroll_x_max()?,
+                bounds.width(),
+            ),
+        };
+        if extent <= 0.0 || max < min {
+            return None;
+        }
+        let pages = ((max - min + extent) / extent).ceil().max(1.0);
+        let page = ((position - min) / extent).round() + 1.0;
+        Some(format!("Page {} of {}", page.clamp(1.0, pages), pages))
+    }
 }
 
 pub(crate) struct PlatformNodeIvars {
@@ -383,6 +419,8 @@ declare_class!(
                 let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) else {
                     return Bool::NO;
                 };
+                // Its new position is told once the app moves it.
+                context.scrolled.set(Some(node.id()));
                 context.do_action(ActionRequest {
                     action,
                     target_tree,
@@ -571,6 +609,37 @@ mod tests {
         let state = tree.state();
         let node = state.node_by_tree_local_id(target, TreeId::ROOT).unwrap();
         NodeWrapper(&node).can_be_focused()
+    }
+
+    fn status(scroll_y: f64, scroll_y_max: f64, height: f64) -> Option<String> {
+        let mut node = Node::new(Role::ScrollView);
+        node.set_bounds(Rect::new(0.0, 0.0, 100.0, height));
+        node.set_scroll_y(scroll_y);
+        node.set_scroll_y_min(0.0);
+        node.set_scroll_y_max(scroll_y_max);
+        with_single(&node, |n| NodeWrapper(n).scroll_status())
+    }
+
+    #[test]
+    fn scroll_status_counts_pages() {
+        assert_eq!(status(0.0, 4000.0, 1000.0).as_deref(), Some("Page 1 of 5"));
+        assert_eq!(
+            status(1000.0, 4000.0, 1000.0).as_deref(),
+            Some("Page 2 of 5")
+        );
+        assert_eq!(
+            status(4000.0, 4000.0, 1000.0).as_deref(),
+            Some("Page 5 of 5")
+        );
+        assert_eq!(status(0.0, 0.0, 1000.0).as_deref(), Some("Page 1 of 1"));
+        assert_eq!(status(0.0, 4000.0, 0.0), None);
+    }
+
+    #[test]
+    fn scroll_status_needs_a_scroll_range() {
+        let mut node = Node::new(Role::ScrollView);
+        node.set_bounds(Rect::new(0.0, 0.0, 100.0, 100.0));
+        assert_eq!(with_single(&node, |n| NodeWrapper(n).scroll_status()), None);
     }
 
     fn wrapper_identifier(node: &Node) -> Option<String> {
