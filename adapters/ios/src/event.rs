@@ -436,7 +436,7 @@ mod tests {
     const ROOT: NodeId = NodeId(0);
     const ROWS: u64 = 50;
 
-    /// A list of labelled rows, scrolled by `offset`.
+    /// A list of text rows, scrolled by `offset`. A label reads its value, as iced writes it.
     fn list(offset: f64, first_label: &str) -> TreeUpdate {
         let mut root = Node::new(Role::ScrollView);
         root.set_bounds(Rect::new(0.0, 0.0, 400.0, 800.0));
@@ -447,9 +447,9 @@ mod tests {
             let top = i as f64 * 60.0 - offset;
             row.set_bounds(Rect::new(0.0, top, 400.0, top + 60.0));
             if i == 1 {
-                row.set_label(first_label);
+                row.set_value(first_label);
             } else {
-                row.set_label(format!("Message {i}"));
+                row.set_value(format!("Message {i}"));
             }
             nodes.push((NodeId(i), row));
         }
@@ -516,7 +516,7 @@ mod tests {
         let mut more = list(0.0, "Hello");
         more.nodes[0].1.push_child(NodeId(ROWS + 1));
         let mut row = Node::new(Role::Label);
-        row.set_label("New");
+        row.set_value("New");
         more.nodes.push((NodeId(ROWS + 1), row));
         let count = changes(list(0.0, "Hello"), more);
         assert_eq!((count.updated, count.members, count.content), (1, 1, 0));
@@ -576,7 +576,7 @@ mod tests {
         while now < start + Duration::from_secs(2) {
             now += Duration::from_millis(10);
             if now.duration_since(start) < Duration::from_secs(1)
-                && now.duration_since(start).as_millis() % 100 == 0
+                && now.duration_since(start).as_millis().is_multiple_of(100)
             {
                 assert_eq!(pacing.settle(now), None, "one timer at a time");
             }
