@@ -85,10 +85,9 @@ impl Context {
         })
     }
 
-    /// Tells assistive technology that the layout changed, at most once per
-    /// [`crate::event::LAYOUT_INTERVAL`]; a change inside an interval is told
-    /// when it ends. Each notice makes VoiceOver read the views again on the
-    /// main thread, where the app also draws.
+    /// Tells assistive technology that the layout changed, when
+    /// [`LayoutPacing`] lets it. Each notice makes VoiceOver read the views
+    /// again on the main thread, where the app also draws.
     pub(crate) fn layout_changed(self: &Rc<Self>) {
         let post = self.layout_pacing.borrow_mut().request(Instant::now());
         match post {
@@ -101,37 +100,22 @@ impl Context {
     fn layout_changed_after(self: &Rc<Self>, delay: Duration) {
         let context = Rc::downgrade(self);
         run_after(delay, move || {
-            if let Some(context) = context.upgrade() {
-                context.layout_pacing.borrow_mut().posted(Instant::now());
-                post_layout_changed();
-            }
-        });
-    }
-
-    /// Tells assistive technology that the layout changed once it has been
-    /// still for [`crate::event::SETTLE_DELAY`], as rows scroll in and out.
-    pub(crate) fn layout_settled(self: &Rc<Self>) {
-        let delay = self.layout_pacing.borrow_mut().settle(Instant::now());
-        if let Some(delay) = delay {
-            self.settle_after(delay);
-        }
-    }
-
-    fn settle_after(self: &Rc<Self>, delay: Duration) {
-        let context = Rc::downgrade(self);
-        run_after(delay, move || {
             let Some(context) = context.upgrade() else {
                 return;
             };
             let left = context
                 .layout_pacing
                 .borrow_mut()
-                .settle_fired(Instant::now());
+                .timer_fired(Instant::now());
             match left {
-                Some(left) => context.settle_after(left),
+                Some(left) => context.layout_changed_after(left),
                 None => post_layout_changed(),
             }
         });
+    }
+
+    pub(crate) fn something_scrolled(&self) {
+        self.layout_pacing.borrow_mut().scrolled(Instant::now());
     }
 
     pub(crate) fn get_or_create_platform_node(

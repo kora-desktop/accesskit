@@ -3,7 +3,7 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-use accesskit::Live;
+use accesskit::{Live, Role};
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, TreeChangeHandler};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{
@@ -33,8 +33,8 @@ pub(crate) enum QueuedEvent {
     },
     /// A layout change with no element to move to, paced by the context.
     LayoutChanged,
-    /// A layout change from scrolling, told once the scrolling stops.
-    LayoutSettled,
+    /// Something scrolled: layout changes wait for it to stop.
+    Scrolled,
     PageScrolled(String),
     NodeDestroyed(FullNodeId),
     Announcement {
@@ -65,7 +65,7 @@ impl QueuedEvent {
                 }
             }
             Self::LayoutChanged => context.layout_changed(),
-            Self::LayoutSettled => context.layout_settled(),
+            Self::Scrolled => context.something_scrolled(),
             Self::PageScrolled(status) => unsafe {
                 UIAccessibilityPostNotification(
                     UIAccessibilityPageScrolledNotification,
@@ -149,111 +149,89 @@ pub(crate) fn post_layout_changed() {
 }
 
 /// The shortest time between two layout change notices.
-pub(crate) const LAYOUT_INTERVAL: Duration = Duration::from_millis(100);
+const LAYOUT_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long nothing must have scrolled before a layout change is told.
+const SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LayoutPost {
     Now,
+    /// Start a timer that asks [`LayoutPacing::timer_fired`].
     After(Duration),
-    /// A notice is already due at the end of the interval.
+    /// A timer already runs.
     Waiting,
 }
 
-/// Paces layout change notices to one per [`LAYOUT_INTERVAL`], with a last
-/// one at the end of the interval so the final layout is always told.
+/// Paces layout change notices to one per [`LAYOUT_INTERVAL`], and none while
+/// something scrolls. One that comes too soon is posted later, so the final
+/// layout is always told.
 #[derive(Debug, Default)]
 pub(crate) struct LayoutPacing {
     last_post: Option<Instant>,
+    last_scroll: Option<Instant>,
     waiting: bool,
-    settle_due: Option<Instant>,
-    settle_armed: bool,
 }
 
 impl LayoutPacing {
+    pub(crate) fn scrolled(&mut self, now: Instant) {
+        self.last_scroll = Some(now);
+    }
+
+    /// How long a notice has to wait, if it does.
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        let interval = self.last_post.map(|last| last + LAYOUT_INTERVAL);
+        let settled = self.last_scroll.map(|last| last + SETTLE_DELAY);
+        interval
+            .max(settled)
+            .map(|due| due.saturating_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
     pub(crate) fn request(&mut self, now: Instant) -> LayoutPost {
         if self.waiting {
             return LayoutPost::Waiting;
         }
-        match self
-            .last_post
-            .map(|last| now.saturating_duration_since(last))
-        {
-            Some(since) if since < LAYOUT_INTERVAL => {
+        match self.wait(now) {
+            Some(left) => {
                 self.waiting = true;
-                LayoutPost::After(LAYOUT_INTERVAL - since)
+                LayoutPost::After(left)
             }
-            _ => {
+            None => {
                 self.last_post = Some(now);
                 LayoutPost::Now
             }
         }
     }
 
-    /// Records the notice that was waiting.
-    pub(crate) fn posted(&mut self, now: Instant) {
-        self.waiting = false;
-        self.last_post = Some(now);
-    }
-
-    /// Asks for a notice once the layout stays still for [`SETTLE_DELAY`].
-    /// Returns the delay of a timer to start, when none runs yet.
-    pub(crate) fn settle(&mut self, now: Instant) -> Option<Duration> {
-        self.settle_due = Some(now + SETTLE_DELAY);
-        if self.settle_armed {
-            return None;
+    /// Returns the time left when something scrolled since the timer started;
+    /// otherwise the notice is due now.
+    pub(crate) fn timer_fired(&mut self, now: Instant) -> Option<Duration> {
+        let left = self.wait(now);
+        if left.is_none() {
+            self.waiting = false;
+            self.last_post = Some(now);
         }
-        self.settle_armed = true;
-        Some(SETTLE_DELAY)
-    }
-
-    /// Records that the settle timer fired. Returns the time left when the
-    /// layout moved since it started; otherwise the notice is due now.
-    pub(crate) fn settle_fired(&mut self, now: Instant) -> Option<Duration> {
-        if let Some(due) = self.settle_due.filter(|due| *due > now) {
-            return Some(due - now);
-        }
-        self.settle_armed = false;
-        self.settle_due = None;
-        self.last_post = Some(now);
-        None
+        left
     }
 }
 
-/// How long the layout must stay still before a change from scrolling is
-/// told.
-pub(crate) const SETTLE_DELAY: Duration = Duration::from_millis(250);
-
-/// What an update to a node changes for VoiceOver.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Change {
-    /// Nothing, or only where it is: VoiceOver asks for frames when it
-    /// needs them, and UIScrollView posts nothing while it scrolls.
-    Moved,
-    /// Which elements it holds, as when rows scroll in and out of view.
-    Members,
-    /// What VoiceOver reads for it.
-    Content,
-}
-
-pub(crate) fn change(old_node: &NodeRef, new_node: &NodeRef) -> Change {
-    if filter(new_node) != FilterResult::Include {
-        return Change::Moved;
-    }
-    if filter(old_node) != FilterResult::Include {
-        return Change::Members;
-    }
-    if NodeWrapper(new_node).reads_differently(&NodeWrapper(old_node)) {
-        return Change::Content;
+/// Whether an update to a node changes what VoiceOver reads for it or which
+/// elements it holds. One that only moved does not: VoiceOver asks for frames
+/// when it needs them, and UIScrollView posts nothing while it scrolls.
+pub(crate) fn changed(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+    // A scroll bar's value is where its view stands.
+    if filter(new_node) != FilterResult::Include || new_node.role() == Role::ScrollBar {
+        return false;
     }
     let children = |node: &NodeRef| {
         node.filtered_children(&filter)
             .map(|child| child.id())
             .collect::<Vec<_>>()
     };
-    if children(old_node) != children(new_node) {
-        Change::Members
-    } else {
-        Change::Moved
-    }
+    filter(old_node) != FilterResult::Include
+        || NodeWrapper(new_node).reads_differently(&NodeWrapper(old_node))
+        || children(old_node) != children(new_node)
 }
 
 pub(crate) fn scrolled(old_node: &NodeRef, new_node: &NodeRef) -> bool {
@@ -278,7 +256,6 @@ pub(crate) struct EventGenerator {
     context: Rc<Context>,
     platform_focus: Option<FullNodeId>,
     layout_event_focus: Option<Option<FullNodeId>>,
-    content_changed: bool,
     scrolled: bool,
     events: Vec<QueuedEvent>,
 }
@@ -290,7 +267,6 @@ impl EventGenerator {
             context,
             platform_focus,
             layout_event_focus: None,
-            content_changed: false,
             scrolled: false,
             events: Vec::new(),
         }
@@ -332,12 +308,11 @@ impl EventGenerator {
 
     pub(crate) fn into_result(self) -> QueuedEvents {
         let mut events = self.events;
+        if self.scrolled {
+            events.push(QueuedEvent::Scrolled);
+        }
         match self.layout_event_focus {
             Some(Some(focus)) => events.push(layout_event(Some(focus))),
-            // Rows that only scrolled in or out wait for the scrolling to stop.
-            Some(None) if self.scrolled && !self.content_changed => {
-                events.push(QueuedEvent::LayoutSettled)
-            }
             Some(None) => events.push(QueuedEvent::LayoutChanged),
             None => {}
         }
@@ -374,13 +349,8 @@ impl TreeChangeHandler for EventGenerator {
             return;
         }
 
-        match change(old_node, new_node) {
-            Change::Moved => {}
-            Change::Members => self.insert_layout_changed_event_if_needed(),
-            Change::Content => {
-                self.content_changed = true;
-                self.insert_layout_changed_event_if_needed();
-            }
+        if changed(old_node, new_node) {
+            self.insert_layout_changed_event_if_needed();
         }
         self.scrolled |= scrolled(old_node, new_node);
 
@@ -430,8 +400,13 @@ impl TreeChangeHandler for EventGenerator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use accesskit::{Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
+    use crate::context::ActionHandlerWrapper;
+    use accesskit::{
+        ActionHandler, ActionRequest, Node, NodeId, Rect, TreeId, TreeInfo, TreeUpdate,
+    };
     use accesskit_consumer::Tree;
+    use objc2::rc::WeakId;
+    use objc2_foundation::MainThreadMarker;
 
     const ROOT: NodeId = NodeId(0);
     const ROWS: u64 = 50;
@@ -461,54 +436,70 @@ mod tests {
         }
     }
 
-    /// Counts the changes an update makes, by kind.
-    #[derive(Default)]
-    struct Count {
-        updated: usize,
-        members: usize,
-        content: usize,
-        scrolled: bool,
-    }
-
-    impl TreeChangeHandler for Count {
-        fn node_added(&mut self, _: &NodeRef) {}
-        fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
-            self.updated += 1;
-            match change(old_node, new_node) {
-                Change::Moved => {}
-                Change::Members => self.members += 1,
-                Change::Content => self.content += 1,
-            }
-            self.scrolled |= scrolled(old_node, new_node);
+    fn context(tree: Tree) -> Rc<Context> {
+        struct Ignore;
+        impl ActionHandler for Ignore {
+            fn do_action(&mut self, _: ActionRequest) {}
         }
-        fn focus_moved(&mut self, _: Option<&NodeRef>, _: Option<&NodeRef>) {}
-        fn node_removed(&mut self, _: &NodeRef) {}
+        // Nothing here reaches UIKit: the tests never raise the events.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let handler = Rc::new(ActionHandlerWrapper::new(Ignore));
+        Context::new(WeakId::default(), tree, handler, mtm)
     }
 
-    fn changes(from: TreeUpdate, to: TreeUpdate) -> Count {
-        let mut tree = Tree::new(from, false);
-        let mut count = Count::default();
-        tree.update_and_process_changes(to, &mut count);
-        count
+    /// What an update has told, in the order it is raised.
+    fn told(context: &Rc<Context>, to: TreeUpdate) -> Vec<QueuedEvent> {
+        let mut generator = EventGenerator::new(context.clone());
+        context
+            .tree
+            .borrow_mut()
+            .update_and_process_changes(to, &mut generator);
+        generator.into_result().events
+    }
+
+    fn layout(events: &[QueuedEvent]) -> Vec<&'static str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueuedEvent::LayoutChanged => Some("changed"),
+                QueuedEvent::Scrolled => Some("scrolled"),
+                QueuedEvent::Generic { .. } => Some("focus"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn update(from: TreeUpdate, to: TreeUpdate) -> Vec<&'static str> {
+        layout(&told(&context(Tree::new(from, false)), to))
     }
 
     #[test]
     fn a_scroll_is_not_a_layout_change() {
-        let mut from = list(0.0, "Hello");
-        from.nodes[0].1.set_scroll_y(0.0);
-        let mut to = list(120.0, "Hello");
-        to.nodes[0].1.set_scroll_y(120.0);
-        let count = changes(from, to);
-        assert!(count.scrolled);
-        assert_eq!(count.updated, ROWS as usize + 1, "every row moved");
-        assert_eq!((count.members, count.content), (0, 0));
+        let scrolled = |offset| {
+            let mut update = list(offset, "Hello");
+            update.nodes[0].1.set_scroll_y(offset);
+            update
+        };
+        assert_eq!(update(scrolled(0.0), scrolled(120.0)), ["scrolled"]);
+
+        // With its scroll bar, whose value is the position.
+        let with_bar = |offset| {
+            let mut update = scrolled(offset);
+            let mut bar = Node::new(Role::ScrollBar);
+            bar.set_numeric_value(offset);
+            update.nodes[0].1.push_child(NodeId(ROWS + 1));
+            update.nodes.push((NodeId(ROWS + 1), bar));
+            update
+        };
+        assert_eq!(update(with_bar(0.0), with_bar(120.0)), ["scrolled"]);
     }
 
     #[test]
     fn a_new_label_is_a_layout_change() {
-        let count = changes(list(0.0, "Hello"), list(0.0, "Hello again"));
-        assert_eq!((count.updated, count.content, count.members), (1, 1, 0));
-        assert!(!count.scrolled);
+        assert_eq!(
+            update(list(0.0, "Hello"), list(0.0, "Hello again")),
+            ["changed"]
+        );
     }
 
     #[test]
@@ -518,78 +509,146 @@ mod tests {
         let mut row = Node::new(Role::Label);
         row.set_value("New");
         more.nodes.push((NodeId(ROWS + 1), row));
-        let count = changes(list(0.0, "Hello"), more);
-        assert_eq!((count.updated, count.members, count.content), (1, 1, 0));
+        assert_eq!(update(list(0.0, "Hello"), more), ["changed"]);
+    }
+
+    /// What is on screen of a list of 1000 rows 400 tall, scrolled by
+    /// `offset`, and the scroll bar. With `keyed`, a row keeps its node as it
+    /// scrolls; otherwise a node is a place on screen, read differently.
+    fn window(offset: u64, keyed: bool) -> TreeUpdate {
+        let first = offset / 400;
+        let mut root = Node::new(Role::ScrollView);
+        root.set_bounds(Rect::new(0.0, 0.0, 400.0, 800.0));
+        root.set_scroll_y(offset as f64);
+        root.set_scroll_y_max(399_200.0);
+        let mut bar = Node::new(Role::ScrollBar);
+        bar.set_numeric_value(offset as f64);
+        let mut rows = vec![(NodeId(5000), bar)];
+        for place in 0..3 {
+            let mut row = Node::new(Role::Label);
+            row.set_value(format!("Message {}", first + place));
+            let top = ((first + place) * 400) as f64 - offset as f64;
+            row.set_bounds(Rect::new(0.0, top, 400.0, top + 400.0));
+            rows.push((NodeId(1 + place + if keyed { first } else { 0 }), row));
+        }
+        root.set_children(rows.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let mut nodes = vec![(ROOT, root)];
+        nodes.extend(rows);
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(ROOT)),
+            tree_id: TreeId::ROOT,
+            focus: ROOT,
+        }
+    }
+
+    /// Runs a notice through `pacing` and its one timer, as the context does.
+    struct Clock {
+        start: Instant,
+        pacing: LayoutPacing,
+        timer: Option<Instant>,
+        posts: Vec<Duration>,
+    }
+
+    impl Clock {
+        fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                pacing: LayoutPacing::default(),
+                timer: None,
+                posts: Vec::new(),
+            }
+        }
+
+        fn at(&mut self, at: Duration, events: &[&str]) {
+            let now = self.start + at;
+            for event in events {
+                match *event {
+                    "scrolled" => self.pacing.scrolled(now),
+                    "changed" => match self.pacing.request(now) {
+                        LayoutPost::Now => self.posts.push(at),
+                        LayoutPost::After(left) => {
+                            assert_eq!(self.timer, None, "one timer at a time");
+                            self.timer = Some(now + left);
+                        }
+                        LayoutPost::Waiting => assert!(self.timer.is_some()),
+                    },
+                    other => panic!("{other}"),
+                }
+            }
+            if self.timer.take_if(|due| *due <= now).is_some() {
+                match self.pacing.timer_fired(now) {
+                    Some(left) => self.timer = Some(now + left),
+                    None => self.posts.push(at),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_scrolled_list_is_told_once_it_settles() {
+        // Fast, and so slow that rows come and go less often than a list
+        // takes to settle.
+        for (keyed, step) in [(true, 80), (false, 80), (true, 40), (false, 40)] {
+            let context = context(Tree::new(window(0, keyed), false));
+            let mut clock = Clock::new();
+            let mut changes = 0;
+            for ms in 1..=3000 {
+                let mut events = Vec::new();
+                // Two seconds at 15 updates a second, then a still one.
+                if ms <= 2000 && ms % 66 == 0 {
+                    events = layout(&told(&context, window(ms / 66 * step, keyed)));
+                    assert_eq!(events[0], "scrolled");
+                    changes += events.len() - 1;
+                }
+                clock.at(Duration::from_millis(ms), &events);
+            }
+            let posts = clock.posts;
+            assert!(changes >= 3, "rows came and went {changes} times");
+            let stopped = Duration::from_millis(1980);
+            assert_eq!(posts, [stopped + SETTLE_DELAY], "rows keyed: {keyed}");
+        }
     }
 
     #[test]
     fn layout_notices_come_at_most_once_an_interval() {
-        let start = Instant::now();
-        let mut pacing = LayoutPacing::default();
-        let mut now_posts = 0;
-        let mut timers = 0;
-        // A second of changes at 120 Hz; a timer posts when it is due.
-        let mut due = None;
-        for i in 0..120 {
-            let now = start + Duration::from_micros(8_333) * i;
-            if due.is_some_and(|due| now >= due) {
-                pacing.posted(now);
-                due = None;
-            }
-            match pacing.request(now) {
-                LayoutPost::Now => now_posts += 1,
-                LayoutPost::After(delay) => {
-                    assert!(delay <= LAYOUT_INTERVAL);
-                    timers += 1;
-                    due = Some(now + delay);
-                }
-                LayoutPost::Waiting => {}
-            }
+        let mut clock = Clock::new();
+        // A second of changes at 125 Hz.
+        for i in 0..125 {
+            clock.at(Duration::from_millis(8) * i, &["changed"]);
         }
-        assert_eq!(now_posts, 1, "the first change is told at once");
-        assert!((9..=10).contains(&timers), "{timers} timed notices");
+        assert_eq!(clock.posts[0], Duration::ZERO, "the first is told at once");
+        assert!((9..=10).contains(&clock.posts.len()), "{:?}", clock.posts);
+        assert!(clock.posts.is_sorted_by(|a, b| *b - *a >= LAYOUT_INTERVAL));
     }
 
     #[test]
     fn a_change_after_a_quiet_interval_is_told_at_once() {
-        let start = Instant::now();
-        let mut pacing = LayoutPacing::default();
-        assert!(matches!(pacing.request(start), LayoutPost::Now));
-        let later = start + LAYOUT_INTERVAL;
-        assert!(matches!(pacing.request(later), LayoutPost::Now));
-        let soon = later + Duration::from_millis(30);
-        match pacing.request(soon) {
-            LayoutPost::After(delay) => assert_eq!(delay, Duration::from_millis(70)),
-            _ => panic!("expected a timed notice"),
-        }
-        assert!(matches!(pacing.request(soon), LayoutPost::Waiting));
+        let mut clock = Clock::new();
+        let ms = Duration::from_millis;
+        clock.at(ms(0), &["changed"]);
+        clock.at(ms(100), &["changed"]);
+        clock.at(ms(130), &["changed"]);
+        assert_eq!(clock.posts, [ms(0), ms(100)]);
+        clock.at(ms(200), &[]);
+        assert_eq!(clock.posts, [ms(0), ms(100), ms(200)]);
     }
 
     #[test]
-    fn scrolling_is_told_once_it_stops() {
-        let start = Instant::now();
-        let mut pacing = LayoutPacing::default();
-        let mut timer = pacing.settle(start).map(|delay| start + delay);
-        let mut posts = 0;
-        // Rows scroll in and out every 100 ms for a second, then stop.
-        let mut now = start;
-        while now < start + Duration::from_secs(2) {
-            now += Duration::from_millis(10);
-            if now.duration_since(start) < Duration::from_secs(1)
-                && now.duration_since(start).as_millis().is_multiple_of(100)
-            {
-                assert_eq!(pacing.settle(now), None, "one timer at a time");
-            }
-            if timer.is_some_and(|at| now >= at) {
-                match pacing.settle_fired(now) {
-                    Some(left) => timer = Some(now + left),
-                    None => {
-                        posts += 1;
-                        timer = None;
-                    }
-                }
-            }
-        }
-        assert_eq!(posts, 1);
+    fn a_change_around_a_scroll_is_told_after_it() {
+        let mut clock = Clock::new();
+        let ms = Duration::from_millis;
+        clock.at(ms(0), &["changed"]);
+        // Waits for its interval, which ends during the scroll.
+        clock.at(ms(20), &["changed"]);
+        clock.at(ms(50), &["scrolled"]);
+        clock.at(ms(100), &["scrolled"]);
+        // Alone, between two steps of the scroll.
+        clock.at(ms(150), &["changed"]);
+        clock.at(ms(200), &["scrolled"]);
+        clock.at(ms(350), &[]);
+        assert_eq!(clock.posts, [ms(0)]);
+        clock.at(ms(450), &[]);
+        assert_eq!(clock.posts, [ms(0), ms(450)]);
     }
 }
