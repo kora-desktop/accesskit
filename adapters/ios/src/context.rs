@@ -9,7 +9,7 @@ use block2::RcBlock;
 use hashbrown::HashMap;
 use objc2::rc::{Retained, WeakId};
 use objc2_foundation::MainThreadMarker;
-use objc2_foundation::{NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{NSArray, NSObject, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use objc2_ui_kit::UIView;
 use std::fmt::Debug;
 use std::ptr::NonNull;
@@ -45,6 +45,9 @@ pub(crate) struct Context {
     pub(crate) tree: RefCell<Tree>,
     pub(crate) action_handler: Rc<dyn ActionHandlerNoMut>,
     platform_nodes: RefCell<HashMap<FullNodeId, Retained<PlatformNode>>>,
+    /// Each container's elements, until the tree changes. UIKit reads a
+    /// container by index and asks for the whole list again for every index.
+    elements: RefCell<HashMap<FullNodeId, Retained<NSArray<NSObject>>>>,
     pub(crate) platform_focus: RefCell<Option<FullNodeId>>,
     /// The scroll view VoiceOver last scrolled, until its new position is
     /// told.
@@ -78,6 +81,7 @@ impl Context {
             tree: RefCell::new(tree),
             action_handler,
             platform_nodes: RefCell::new(HashMap::new()),
+            elements: RefCell::new(HashMap::new()),
             platform_focus: RefCell::new(None),
             scrolled: Cell::new(None),
             layout_pacing: RefCell::new(LayoutPacing::default()),
@@ -129,6 +133,24 @@ impl Context {
         let result = PlatformNode::new(self, id)?;
         self.platform_nodes.borrow_mut().insert(id, result.clone());
         Some(result)
+    }
+
+    /// The elements of the node `id`, made by `make` once per tree state.
+    pub(crate) fn elements(
+        &self,
+        id: FullNodeId,
+        make: impl FnOnce() -> Retained<NSArray<NSObject>>,
+    ) -> Retained<NSArray<NSObject>> {
+        if let Some(elements) = self.elements.borrow().get(&id) {
+            return elements.clone();
+        }
+        let elements = make();
+        self.elements.borrow_mut().insert(id, elements.clone());
+        elements
+    }
+
+    pub(crate) fn tree_changed(&self) {
+        self.elements.borrow_mut().clear();
     }
 
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) -> Option<Retained<PlatformNode>> {
