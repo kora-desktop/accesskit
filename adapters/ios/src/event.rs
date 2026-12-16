@@ -4,7 +4,7 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{Live, Role};
-use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, TreeChangeHandler};
+use accesskit_consumer::{FilterCache, FilterResult, FullNodeId, NodeRef, TreeChangeHandler};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{
     NSAttributedString, NSAttributedStringKey, NSMutableDictionary, NSNumber, NSString,
@@ -15,13 +15,13 @@ use objc2_ui_kit::{
     UIAccessibilityPostNotification, UIAccessibilityScreenChangedNotification,
     UIAccessibilitySpeechAttributeQueueAnnouncement,
 };
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::{
     context::Context,
-    filters::filter,
     node::{NodeWrapper, PlatformNode},
     util::{announcement_priority_high, announcement_priority_key, announcement_priority_low},
 };
@@ -219,19 +219,24 @@ impl LayoutPacing {
 /// Whether an update to a node changes what VoiceOver reads for it or which
 /// elements it holds. One that only moved does not: VoiceOver asks for frames
 /// when it needs them, and UIScrollView posts nothing while it scrolls.
-pub(crate) fn changed(old_node: &NodeRef, new_node: &NodeRef) -> bool {
+pub(crate) fn changed(
+    old_node: &NodeRef,
+    new_node: &NodeRef,
+    old_filter: &impl Fn(&NodeRef) -> FilterResult,
+    new_filter: &impl Fn(&NodeRef) -> FilterResult,
+) -> bool {
     // A scroll bar's value is where its view stands.
-    if filter(new_node) != FilterResult::Include || new_node.role() == Role::ScrollBar {
+    if new_filter(new_node) != FilterResult::Include || new_node.role() == Role::ScrollBar {
         return false;
     }
-    let children = |node: &NodeRef| {
-        node.filtered_children(&filter)
+    let children = |node: &NodeRef, filter: &dyn Fn(&NodeRef) -> FilterResult| {
+        node.filtered_children(filter)
             .map(|child| child.id())
             .collect::<Vec<_>>()
     };
-    filter(old_node) != FilterResult::Include
+    old_filter(old_node) != FilterResult::Include
         || NodeWrapper(new_node).reads_differently(&NodeWrapper(old_node))
-        || children(old_node) != children(new_node)
+        || children(old_node, old_filter) != children(new_node, new_filter)
 }
 
 pub(crate) fn scrolled(old_node: &NodeRef, new_node: &NodeRef) -> bool {
@@ -258,6 +263,11 @@ pub(crate) struct EventGenerator {
     layout_event_focus: Option<Option<FullNodeId>>,
     scrolled: bool,
     events: Vec<QueuedEvent>,
+    /// What the filter said of each node of the tree before and after this
+    /// update. A scroll moves every row, and each row's verdict depends on all
+    /// its ancestors', so judging every row on its own took most of an update.
+    old_filter: RefCell<FilterCache>,
+    new_filter: RefCell<FilterCache>,
 }
 
 impl EventGenerator {
@@ -269,7 +279,17 @@ impl EventGenerator {
             layout_event_focus: None,
             scrolled: false,
             events: Vec::new(),
+            old_filter: RefCell::default(),
+            new_filter: RefCell::default(),
         }
+    }
+
+    fn old_filter(&self, node: &NodeRef) -> FilterResult {
+        self.old_filter.borrow_mut().common_filter(node)
+    }
+
+    fn new_filter(&self, node: &NodeRef) -> FilterResult {
+        self.new_filter.borrow_mut().common_filter(node)
     }
 
     fn insert_focus_moved_event_if_needed(&mut self, focus: FullNodeId) {
@@ -298,7 +318,7 @@ impl EventGenerator {
         to_remove.push_back(*node);
 
         while let Some(node) = to_remove.pop_front() {
-            for child in node.filtered_children(&filter) {
+            for child in node.filtered_children(&|node: &NodeRef| self.old_filter(node)) {
                 to_remove.push_back(child);
             }
 
@@ -322,7 +342,7 @@ impl EventGenerator {
 
 impl TreeChangeHandler for EventGenerator {
     fn node_added(&mut self, node: &NodeRef) {
-        if filter(node) != FilterResult::Include {
+        if self.new_filter(node) != FilterResult::Include {
             return;
         }
         self.insert_layout_changed_event_if_needed();
@@ -335,9 +355,9 @@ impl TreeChangeHandler for EventGenerator {
     }
 
     fn node_updated(&mut self, old_node: &NodeRef, new_node: &NodeRef) {
-        let old_filter_result = filter(old_node);
+        let old_filter_result = self.old_filter(old_node);
         let old_included = old_filter_result == FilterResult::Include;
-        let new_filter_result = filter(new_node);
+        let new_filter_result = self.new_filter(new_node);
         let new_included = new_filter_result == FilterResult::Include;
 
         if old_included && !new_included {
@@ -349,7 +369,12 @@ impl TreeChangeHandler for EventGenerator {
             return;
         }
 
-        if changed(old_node, new_node) {
+        if changed(
+            old_node,
+            new_node,
+            &|node: &NodeRef| self.old_filter(node),
+            &|node: &NodeRef| self.new_filter(node),
+        ) {
             self.insert_layout_changed_event_if_needed();
         }
         self.scrolled |= scrolled(old_node, new_node);
@@ -382,7 +407,7 @@ impl TreeChangeHandler for EventGenerator {
 
     fn focus_moved(&mut self, _old_node: Option<&NodeRef>, new_node: Option<&NodeRef>) {
         if let Some(new_node) = new_node {
-            if filter(new_node) != FilterResult::Include {
+            if self.new_filter(new_node) != FilterResult::Include {
                 return;
             }
             self.insert_focus_moved_event_if_needed(new_node.id());
@@ -390,7 +415,7 @@ impl TreeChangeHandler for EventGenerator {
     }
 
     fn node_removed(&mut self, node: &NodeRef) {
-        if filter(node) != FilterResult::Include {
+        if self.old_filter(node) != FilterResult::Include {
             return;
         }
         self.remove_node(node.id());
