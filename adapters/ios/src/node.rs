@@ -435,18 +435,20 @@ declare_class!(
         #[method_id(accessibilityElements)]
         fn elements(&self) -> Option<Retained<NSArray<NSObject>>> {
             self.resolve_with_context(|node, _, context| {
-                // If this node is itself a leaf accessibility element, hide
-                // its descendants — they contribute to the node's label, not
-                // independent focus targets.
-                if filter_for_is_accessibility_element(node) == FilterResult::Include {
-                    return NSArray::new();
-                }
-                let children: Vec<Retained<NSObject>> = node
-                    .filtered_children(&filter)
-                    .filter_map(|child| context.get_or_create_platform_node(child.id()))
-                    .map(PlatformNode::into_ns_object)
-                    .collect();
-                NSArray::from_vec(children)
+                context.elements(node.id(), || {
+                    // If this node is itself a leaf accessibility element, hide
+                    // its descendants — they contribute to the node's label, not
+                    // independent focus targets.
+                    if filter_for_is_accessibility_element(node) == FilterResult::Include {
+                        return NSArray::new();
+                    }
+                    let children: Vec<Retained<NSObject>> = node
+                        .filtered_children(&filter)
+                        .filter_map(|child| context.get_or_create_platform_node(child.id()))
+                        .map(PlatformNode::into_ns_object)
+                        .collect();
+                    NSArray::from_vec(children)
+                })
             })
         }
 
