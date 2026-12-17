@@ -431,6 +431,7 @@ impl Adapter {
                     let mut tree = context.tree.borrow_mut();
                     tree.update_and_process_changes(update, &mut event_generator);
                 }
+                context.tree_changed();
                 Some(event_generator.into_result())
             }
         }

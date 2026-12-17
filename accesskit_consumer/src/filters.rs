@@ -4,8 +4,9 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{Rect, Role};
+use hashbrown::HashMap;
 
-use crate::node::NodeRef;
+use crate::node::{FullNodeId, NodeRef};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FilterResult {
@@ -52,12 +53,43 @@ fn is_first_sibling_in_parent_bbox<'a>(
 }
 
 pub fn common_filter(node: &NodeRef) -> FilterResult {
+    common_filter_with_parent(node, &mut |parent| common_filter(parent))
+}
+
+/// [`common_filter`] for many nodes of one tree state, such as every node an
+/// update changed: each ancestor is judged once, where [`common_filter`]
+/// judges the whole chain of ancestors again for every node.
+#[derive(Debug, Default)]
+pub struct FilterCache {
+    results: HashMap<FullNodeId, FilterResult>,
+}
+
+impl FilterCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The same result as [`common_filter`]. Use one cache per tree state.
+    pub fn common_filter(&mut self, node: &NodeRef) -> FilterResult {
+        if let Some(result) = self.results.get(&node.id()) {
+            return *result;
+        }
+        let result = common_filter_with_parent(node, &mut |parent| self.common_filter(parent));
+        self.results.insert(node.id(), result);
+        result
+    }
+}
+
+fn common_filter_with_parent(
+    node: &NodeRef,
+    parent_filter: &mut dyn FnMut(&NodeRef) -> FilterResult,
+) -> FilterResult {
     if let Some(result) = common_filter_base(node) {
         return result;
     }
 
     if let Some(parent) = node.parent() {
-        if common_filter(&parent) == FilterResult::ExcludeSubtree {
+        if parent_filter(&parent) == FilterResult::ExcludeSubtree {
             return FilterResult::ExcludeSubtree;
         }
     }
@@ -101,7 +133,7 @@ pub fn common_filter_with_root_exception(node: &NodeRef) -> FilterResult {
 #[cfg(test)]
 mod tests {
     use accesskit::{Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate};
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     use super::{
         FilterResult::{self, *},
@@ -391,6 +423,93 @@ mod tests {
         let tree = clipped_children_test_tree();
         assert_filter_result(ExcludeSubtree, &tree, NodeId(10));
         assert_filter_result(ExcludeSubtree, &tree, NodeId(11));
+    }
+
+    fn nested_clipped_tree() -> crate::Tree {
+        let node = |role, bounds: Option<Rect>, children: Vec<NodeId>| {
+            let mut node = Node::new(role);
+            if let Some(bounds) = bounds {
+                node.set_bounds(bounds);
+            }
+            node.set_children(children);
+            node
+        };
+        let mut hidden = node(Role::Group, None, vec![NodeId(8)]);
+        hidden.set_hidden();
+        let mut scroll = node(
+            Role::ScrollView,
+            Some(Rect::new(0.0, 0.0, 30.0, 30.0)),
+            vec![NodeId(4), NodeId(5), NodeId(6)],
+        );
+        scroll.set_clips_children();
+        let update = TreeUpdate {
+            nodes: vec![
+                (
+                    NodeId(0),
+                    node(Role::Window, None, vec![NodeId(1), NodeId(2)]),
+                ),
+                (
+                    NodeId(1),
+                    node(Role::GenericContainer, None, vec![NodeId(3)]),
+                ),
+                (NodeId(2), hidden),
+                (NodeId(3), scroll),
+                (
+                    NodeId(4),
+                    node(Role::Group, Some(Rect::new(0.0, 0.0, 30.0, 10.0)), vec![]),
+                ),
+                (
+                    NodeId(5),
+                    node(Role::Group, Some(Rect::new(0.0, 40.0, 30.0, 50.0)), vec![]),
+                ),
+                (
+                    NodeId(6),
+                    node(
+                        Role::Group,
+                        Some(Rect::new(0.0, 50.0, 30.0, 60.0)),
+                        vec![NodeId(7)],
+                    ),
+                ),
+                (
+                    NodeId(7),
+                    node(Role::Button, Some(Rect::new(0.0, 50.0, 30.0, 60.0)), vec![]),
+                ),
+                (NodeId(8), node(Role::Button, None, vec![])),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        crate::Tree::new(update, false)
+    }
+
+    #[test]
+    fn cache_matches_common_filter() {
+        for (tree, count) in [
+            (clipped_children_test_tree(), 12),
+            (nested_clipped_tree(), 9),
+        ] {
+            let state = tree.state();
+            let node = |i| state.node_by_id(nid(NodeId(i))).unwrap();
+            // Leaves first fills the cache from below, the root first from above.
+            for order in [(0..count).rev().collect::<Vec<_>>(), (0..count).collect()] {
+                let mut cache = super::FilterCache::new();
+                for &i in &order {
+                    assert_eq!(
+                        common_filter(&node(i)),
+                        cache.common_filter(&node(i)),
+                        "node {i}"
+                    );
+                }
+            }
+        }
+        let tree = nested_clipped_tree();
+        let mut cache = super::FilterCache::new();
+        let node = |i| tree.state().node_by_id(nid(NodeId(i))).unwrap();
+        assert_eq!(cache.common_filter(&node(7)), ExcludeSubtree);
+        assert_eq!(cache.common_filter(&node(8)), ExcludeSubtree);
+        assert_eq!(cache.common_filter(&node(4)), Include);
+        assert_eq!(cache.common_filter(&node(5)), Include);
     }
 
     #[test]
