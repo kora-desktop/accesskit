@@ -4,7 +4,7 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{ActionHandler, ActionRequest};
-use accesskit_consumer::{FullNodeId, Tree};
+use accesskit_consumer::{FilterCache, FilterResult, FullNodeId, NodeRef, Tree};
 use block2::RcBlock;
 use hashbrown::HashMap;
 use objc2::rc::{Retained, WeakId};
@@ -20,6 +20,7 @@ use std::{
 };
 
 use crate::event::{LayoutPacing, LayoutPost, post_layout_changed};
+use crate::filters::filter_for_is_accessibility_element_with;
 use crate::node::PlatformNode;
 
 pub(crate) trait ActionHandlerNoMut {
@@ -48,6 +49,11 @@ pub(crate) struct Context {
     /// Each container's elements, until the tree changes. UIKit reads a
     /// container by index and asks for the whole list again for every index.
     elements: RefCell<HashMap<FullNodeId, Retained<NSArray<NSObject>>>>,
+    /// What the filter said of each node, and whether each is an element,
+    /// until the tree changes. One read of the tree asks this of every node
+    /// several times, and each answer judged all the node's ancestors again.
+    filter_results: RefCell<FilterCache>,
+    element_results: RefCell<HashMap<FullNodeId, FilterResult>>,
     pub(crate) platform_focus: RefCell<Option<FullNodeId>>,
     /// The scroll view VoiceOver last scrolled, until its new position is
     /// told.
@@ -82,6 +88,8 @@ impl Context {
             action_handler,
             platform_nodes: RefCell::new(HashMap::new()),
             elements: RefCell::new(HashMap::new()),
+            filter_results: RefCell::default(),
+            element_results: RefCell::new(HashMap::new()),
             platform_focus: RefCell::new(None),
             scrolled: Cell::new(None),
             layout_pacing: RefCell::new(LayoutPacing::default()),
@@ -149,8 +157,26 @@ impl Context {
         elements
     }
 
+    /// [`filter`](crate::filters::filter) of `node`, in the current tree.
+    pub(crate) fn filter(&self, node: &NodeRef) -> FilterResult {
+        self.filter_results.borrow_mut().common_filter(node)
+    }
+
+    /// [`filter_for_is_accessibility_element`] of `node`, in the current tree.
+    pub(crate) fn is_element(&self, node: &NodeRef) -> FilterResult {
+        if let Some(result) = self.element_results.borrow().get(&node.id()) {
+            return *result;
+        }
+        let result =
+            filter_for_is_accessibility_element_with(node, &|node: &NodeRef| self.filter(node));
+        self.element_results.borrow_mut().insert(node.id(), result);
+        result
+    }
+
     pub(crate) fn tree_changed(&self) {
         self.elements.borrow_mut().clear();
+        *self.filter_results.borrow_mut() = FilterCache::new();
+        self.element_results.borrow_mut().clear();
     }
 
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) -> Option<Retained<PlatformNode>> {

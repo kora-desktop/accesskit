@@ -235,7 +235,7 @@ pub(crate) fn changed(
             .collect::<Vec<_>>()
     };
     old_filter(old_node) != FilterResult::Include
-        || NodeWrapper(new_node).reads_differently(&NodeWrapper(old_node))
+        || NodeWrapper(new_node).reads_differently(&NodeWrapper(old_node), new_filter, old_filter)
         || children(old_node, old_filter) != children(new_node, new_filter)
 }
 

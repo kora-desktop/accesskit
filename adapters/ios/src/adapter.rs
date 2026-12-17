@@ -12,7 +12,7 @@ use accesskit::{
     ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Node, NodeId, Role,
     TreeId, TreeInfo, TreeUpdate,
 };
-use accesskit_consumer::{FilterResult, Tree};
+use accesskit_consumer::{FilterResult, NodeRef, Tree};
 use objc2::{
     ClassType, DeclaredClass, declare_class, msg_send_id,
     mutability::MainThreadOnly,
@@ -44,7 +44,7 @@ use std::{ffi::c_void, ptr::null_mut};
 use crate::{
     context::{ActionHandlerNoMut, ActionHandlerWrapper, Context},
     event::{EventGenerator, QueuedEvents, layout_event, screen_changed_event},
-    filters::{element_at_point, filter},
+    filters::element_at_point,
     node::PlatformNode,
     util::from_cg_point,
 };
@@ -463,14 +463,14 @@ impl Adapter {
         let state = tree.state();
         let node = state.root();
 
-        let platform_nodes = if filter(&node) == FilterResult::Include {
+        let platform_nodes = if context.filter(&node) == FilterResult::Include {
             context
                 .get_or_create_platform_node(node.id())
                 .map(PlatformNode::into_ns_object)
                 .into_iter()
                 .collect::<Vec<Retained<NSObject>>>()
         } else {
-            node.filtered_children(filter)
+            node.filtered_children(|node: &NodeRef| context.filter(node))
                 .filter_map(|node| context.get_or_create_platform_node(node.id()))
                 .map(PlatformNode::into_ns_object)
                 .collect::<Vec<Retained<NSObject>>>()

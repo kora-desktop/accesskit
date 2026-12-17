@@ -29,7 +29,7 @@ use std::rc::{Rc, Weak};
 
 use crate::{
     context::Context,
-    filters::{filter, filter_for_is_accessibility_element},
+    filters::filter,
     util::{
         UIAccessibilityExpandedStatus, text_entry_traits, to_cg_rect, to_screen_rect,
         toggle_button_trait,
@@ -62,6 +62,20 @@ enum FrameSource {
 }
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
+
+/// The actions that make a node something VoiceOver can act on.
+const NON_SCROLL_ACTIONS: [Action; 10] = [
+    Action::Click,
+    Action::Focus,
+    Action::Increment,
+    Action::Decrement,
+    Action::Expand,
+    Action::Collapse,
+    Action::CustomAction,
+    Action::ReplaceSelectedText,
+    Action::SetTextSelection,
+    Action::SetValue,
+];
 
 impl NodeWrapper<'_> {
     pub(crate) fn label(&self) -> Option<String> {
@@ -102,26 +116,35 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn has_non_scroll_action(&self) -> bool {
-        self.0.supports_action(Action::Click, &filter)
-            || self.0.supports_action(Action::Focus, &filter)
-            || self.0.supports_action(Action::Increment, &filter)
-            || self.0.supports_action(Action::Decrement, &filter)
-            || self.0.supports_action(Action::Expand, &filter)
-            || self.0.supports_action(Action::Collapse, &filter)
-            || self.0.supports_action(Action::CustomAction, &filter)
-            || self.0.supports_action(Action::ReplaceSelectedText, &filter)
-            || self.0.supports_action(Action::SetTextSelection, &filter)
-            || self.0.supports_action(Action::SetValue, &filter)
+    /// Whether the node, or its filtered parent for its children, supports an
+    /// action other than scrolling. `filter` judges the ancestors; the parent
+    /// is found once, not once per action.
+    pub(crate) fn has_non_scroll_action_with(
+        &self,
+        filter: &impl Fn(&NodeRef) -> FilterResult,
+    ) -> bool {
+        let data = self.0.data();
+        if NON_SCROLL_ACTIONS
+            .iter()
+            .any(|action| data.supports_action(*action))
+        {
+            return true;
+        }
+        self.0.filtered_parent(filter).is_some_and(|parent| {
+            let parent = parent.data();
+            NON_SCROLL_ACTIONS
+                .iter()
+                .any(|action| parent.child_supports_action(*action))
+        })
     }
 
-    pub(crate) fn can_be_focused(&self) -> bool {
+    pub(crate) fn can_be_focused_with(&self, filter: &impl Fn(&NodeRef) -> FilterResult) -> bool {
         self.0.has_label()
             || self.0.toggled().is_some()
             || self.0.has_value()
             || self.0.numeric_value().is_some()
             || self.0.has_description()
-            || self.has_non_scroll_action()
+            || self.has_non_scroll_action_with(filter)
     }
 
     fn traits(&self) -> UIAccessibilityTraits {
@@ -197,15 +220,21 @@ impl NodeWrapper<'_> {
 
     /// Whether VoiceOver reads this node differently from `old`, the same
     /// node before an update. Where it is on screen and what it holds are
-    /// left to the caller.
-    pub(crate) fn reads_differently(&self, old: &NodeWrapper) -> bool {
+    /// left to the caller. `filter` and `old_filter` judge ancestors in the
+    /// new and old tree.
+    pub(crate) fn reads_differently(
+        &self,
+        old: &NodeWrapper,
+        filter: &impl Fn(&NodeRef) -> FilterResult,
+        old_filter: &impl Fn(&NodeRef) -> FilterResult,
+    ) -> bool {
         self.label() != old.label()
             || self.hint() != old.hint()
             || self.value() != old.value()
             || self.traits() != old.traits()
             || self.container_type() != old.container_type()
             || self.identifier() != old.identifier()
-            || self.can_be_focused() != old.can_be_focused()
+            || self.can_be_focused_with(filter) != old.can_be_focused_with(old_filter)
             || self.0.data().is_expanded() != old.0.data().is_expanded()
     }
 
@@ -271,8 +300,10 @@ declare_class!(
 
         #[method(isAccessibilityElement)]
         fn is_element(&self) -> bool {
-            self.resolve(|node| filter_for_is_accessibility_element(node) == FilterResult::Include)
-                .unwrap_or(false)
+            self.resolve_with_context(|node, _, context| {
+                context.is_element(node) == FilterResult::Include
+            })
+            .unwrap_or(false)
         }
 
         #[method_id(accessibilityLabel)]
@@ -439,11 +470,11 @@ declare_class!(
                     // If this node is itself a leaf accessibility element, hide
                     // its descendants — they contribute to the node's label, not
                     // independent focus targets.
-                    if filter_for_is_accessibility_element(node) == FilterResult::Include {
+                    if context.is_element(node) == FilterResult::Include {
                         return NSArray::new();
                     }
                     let children: Vec<Retained<NSObject>> = node
-                        .filtered_children(&filter)
+                        .filtered_children(&|node: &NodeRef| context.filter(node))
                         .filter_map(|child| context.get_or_create_platform_node(child.id()))
                         .map(PlatformNode::into_ns_object)
                         .collect();
@@ -610,7 +641,7 @@ mod tests {
         let tree = build_tree(nodes);
         let state = tree.state();
         let node = state.node_by_tree_local_id(target, TreeId::ROOT).unwrap();
-        NodeWrapper(&node).can_be_focused()
+        NodeWrapper(&node).can_be_focused_with(&filter)
     }
 
     fn status(scroll_y: f64, scroll_y_max: f64, height: f64) -> Option<String> {
@@ -775,6 +806,62 @@ mod tests {
     }
 
     // ---- can_be_focused ----
+
+    fn row_in_list(list_child_action: Option<Action>) -> Vec<(NodeId, Node)> {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+        let mut list = Node::new(Role::List);
+        if let Some(action) = list_child_action {
+            list.add_child_action(action);
+        }
+        list.set_children(vec![NodeId(2)]);
+        let mut wrapper = Node::new(Role::GenericContainer);
+        wrapper.set_children(vec![NodeId(3)]);
+        let row = Node::new(Role::Label);
+        vec![
+            (ROOT_ID, root),
+            (NodeId(1), list),
+            (NodeId(2), wrapper),
+            (NodeId(3), row),
+        ]
+    }
+
+    fn row_has_non_scroll_action(nodes: Vec<(NodeId, Node)>) -> (bool, usize) {
+        let tree = build_tree(nodes);
+        let state = tree.state();
+        let row = state
+            .node_by_tree_local_id(NodeId(3), TreeId::ROOT)
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let counted = |node: &NodeRef| {
+            calls.set(calls.get() + 1);
+            filter(node)
+        };
+        let result = NodeWrapper(&row).has_non_scroll_action_with(&counted);
+        let per_action = NON_SCROLL_ACTIONS
+            .iter()
+            .any(|action| row.supports_action(*action, &filter));
+        assert_eq!(result, per_action);
+        (result, calls.get())
+    }
+
+    #[test]
+    fn child_action_of_filtered_parent_counts() {
+        let (result, _) = row_has_non_scroll_action(row_in_list(Some(Action::Click)));
+        assert!(result);
+        let (result, _) = row_has_non_scroll_action(row_in_list(Some(Action::SetValue)));
+        assert!(result);
+        let (result, _) = row_has_non_scroll_action(row_in_list(Some(Action::ScrollDown)));
+        assert!(!result);
+    }
+
+    #[test]
+    fn filtered_parent_is_found_once() {
+        // The wrapper, then the list: once, not once per action.
+        let (result, calls) = row_has_non_scroll_action(row_in_list(None));
+        assert!(!result);
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn focusable_button() {
