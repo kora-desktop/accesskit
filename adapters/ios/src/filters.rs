@@ -27,13 +27,21 @@ use crate::node::NodeWrapper;
 /// labeling info to the parent, so the parent should remain the
 /// accessibility element.
 pub(crate) fn filter_for_is_accessibility_element(node: &NodeRef) -> FilterResult {
+    filter_for_is_accessibility_element_with(node, &filter)
+}
+
+/// [`filter_for_is_accessibility_element`], judging nodes with `filter`.
+pub(crate) fn filter_for_is_accessibility_element_with(
+    node: &NodeRef,
+    filter: &impl Fn(&NodeRef) -> FilterResult,
+) -> FilterResult {
     let result = filter(node);
     if result != FilterResult::Include {
         return result;
     }
 
     let wrapper = NodeWrapper(node);
-    if wrapper.has_non_scroll_action()
+    if wrapper.has_non_scroll_action_with(filter)
         || node.toggled().is_some()
         || node.has_value()
         || node.numeric_value().is_some()
@@ -44,8 +52,9 @@ pub(crate) fn filter_for_is_accessibility_element(node: &NodeRef) -> FilterResul
     // If this node has any filtered children that are focusable or are
     // themselves containers (have their own filtered children), it should be
     // a container, not an accessibility element.
-    if node.filtered_children(&filter).any(|child| {
-        NodeWrapper(&child).can_be_focused() || child.filtered_children(&filter).next().is_some()
+    if node.filtered_children(filter).any(|child| {
+        NodeWrapper(&child).can_be_focused_with(filter)
+            || child.filtered_children(filter).next().is_some()
     }) {
         return FilterResult::ExcludeNode;
     }
