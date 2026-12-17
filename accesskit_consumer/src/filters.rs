@@ -4,6 +4,7 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{Rect, Role};
+use core::cell::RefCell;
 use hashbrown::HashMap;
 
 use crate::node::{FullNodeId, NodeRef};
@@ -15,12 +16,17 @@ pub enum FilterResult {
     ExcludeSubtree,
 }
 
-fn common_filter_base(node: &NodeRef) -> Option<FilterResult> {
+/// What the filter says of `node` from the node alone, if that settles it.
+/// `is_hidden` says whether the node or an ancestor is hidden.
+fn common_filter_base_with(
+    node: &NodeRef,
+    is_hidden: &impl Fn(&NodeRef) -> bool,
+) -> Option<FilterResult> {
     if node.is_focused() {
         return Some(FilterResult::Include);
     }
 
-    if node.is_hidden() {
+    if is_hidden(node) {
         return Some(FilterResult::ExcludeSubtree);
     }
 
@@ -35,10 +41,6 @@ fn common_filter_base(node: &NodeRef) -> Option<FilterResult> {
     }
 
     None
-}
-
-fn common_filter_without_parent_checks(node: &NodeRef) -> FilterResult {
-    common_filter_base(node).unwrap_or(FilterResult::Include)
 }
 
 fn is_first_sibling_in_parent_bbox<'a>(
@@ -62,6 +64,9 @@ pub fn common_filter(node: &NodeRef) -> FilterResult {
 #[derive(Debug, Default)]
 pub struct FilterCache {
     results: HashMap<FullNodeId, FilterResult>,
+    /// Whether each node or an ancestor is hidden. Every node the filter looks
+    /// at asks this, and on its own it walks up to the root.
+    hidden: RefCell<HashMap<FullNodeId, bool>>,
 }
 
 impl FilterCache {
@@ -71,22 +76,57 @@ impl FilterCache {
 
     /// The same result as [`common_filter`]. Use one cache per tree state.
     pub fn common_filter(&mut self, node: &NodeRef) -> FilterResult {
-        if let Some(result) = self.results.get(&node.id()) {
-            return *result;
-        }
-        let result = common_filter_with_parent(node, &mut |parent| self.common_filter(parent));
-        self.results.insert(node.id(), result);
-        result
+        cached_filter(node, &mut self.results, &self.hidden)
     }
+}
+
+fn cached_filter(
+    node: &NodeRef,
+    results: &mut HashMap<FullNodeId, FilterResult>,
+    hidden: &RefCell<HashMap<FullNodeId, bool>>,
+) -> FilterResult {
+    if let Some(result) = results.get(&node.id()) {
+        return *result;
+    }
+    let is_hidden = |node: &NodeRef| is_hidden_cached(node, hidden);
+    let result = common_filter_with_parent_and(
+        node,
+        &mut |parent| cached_filter(parent, results, hidden),
+        &is_hidden,
+    );
+    results.insert(node.id(), result);
+    result
+}
+
+fn is_hidden_cached(node: &NodeRef, hidden: &RefCell<HashMap<FullNodeId, bool>>) -> bool {
+    if let Some(result) = hidden.borrow().get(&node.id()) {
+        return *result;
+    }
+    let result = node.data().is_hidden()
+        || node
+            .parent()
+            .is_some_and(|parent| is_hidden_cached(&parent, hidden));
+    hidden.borrow_mut().insert(node.id(), result);
+    result
 }
 
 fn common_filter_with_parent(
     node: &NodeRef,
     parent_filter: &mut dyn FnMut(&NodeRef) -> FilterResult,
 ) -> FilterResult {
-    if let Some(result) = common_filter_base(node) {
+    common_filter_with_parent_and(node, parent_filter, &|node| node.is_hidden())
+}
+
+fn common_filter_with_parent_and(
+    node: &NodeRef,
+    parent_filter: &mut dyn FnMut(&NodeRef) -> FilterResult,
+    is_hidden: &impl Fn(&NodeRef) -> bool,
+) -> FilterResult {
+    if let Some(result) = common_filter_base_with(node, is_hidden) {
         return result;
     }
+    let without_parent_checks =
+        |node: &NodeRef| common_filter_base_with(node, is_hidden).unwrap_or(FilterResult::Include);
 
     if let Some(parent) = node.parent() {
         if parent_filter(&parent) == FilterResult::ExcludeSubtree {
@@ -94,7 +134,7 @@ fn common_filter_with_parent(
         }
     }
 
-    if let Some(parent) = node.filtered_parent(&common_filter_without_parent_checks) {
+    if let Some(parent) = node.filtered_parent(&without_parent_checks) {
         if parent.clips_children() {
             // If the parent clips its children, then exclude this subtree
             // if this child's bounding box isn't inside the parent's bounding
@@ -106,10 +146,10 @@ fn common_filter_with_parent(
                 if let Some(parent_bbox) = parent.bounding_box() {
                     if bbox.intersect(parent_bbox).is_empty()
                         && !(is_first_sibling_in_parent_bbox(
-                            node.following_filtered_siblings(&common_filter_without_parent_checks),
+                            node.following_filtered_siblings(&without_parent_checks),
                             parent_bbox,
                         ) || is_first_sibling_in_parent_bbox(
-                            node.preceding_filtered_siblings(&common_filter_without_parent_checks),
+                            node.preceding_filtered_siblings(&without_parent_checks),
                             parent_bbox,
                         ))
                     {
@@ -510,6 +550,68 @@ mod tests {
         assert_eq!(cache.common_filter(&node(8)), ExcludeSubtree);
         assert_eq!(cache.common_filter(&node(4)), Include);
         assert_eq!(cache.common_filter(&node(5)), Include);
+    }
+
+    fn hidden_tree(focus: NodeId) -> crate::Tree {
+        let node = |role, hidden, children: Vec<NodeId>| {
+            let mut node = Node::new(role);
+            if hidden {
+                node.set_hidden();
+            }
+            node.set_children(children);
+            node
+        };
+        let update = TreeUpdate {
+            nodes: vec![
+                (
+                    NodeId(0),
+                    node(Role::Window, false, vec![NodeId(1), NodeId(5)]),
+                ),
+                (
+                    NodeId(1),
+                    node(Role::GenericContainer, true, vec![NodeId(2)]),
+                ),
+                (
+                    NodeId(2),
+                    node(Role::Button, false, vec![NodeId(3), NodeId(4)]),
+                ),
+                (NodeId(3), node(Role::Label, false, vec![])),
+                (NodeId(4), node(Role::GenericContainer, false, vec![])),
+                (NodeId(5), node(Role::Group, false, vec![NodeId(6)])),
+                (NodeId(6), node(Role::Label, true, vec![NodeId(7)])),
+                (NodeId(7), node(Role::Label, false, vec![])),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus,
+        };
+        // The host has focus, so the focused node counts.
+        crate::Tree::new(update, true)
+    }
+
+    #[test]
+    fn cache_matches_common_filter_with_hidden_ancestors() {
+        for focus in [NodeId(0), NodeId(2), NodeId(6)] {
+            let tree = hidden_tree(focus);
+            let state = tree.state();
+            let node = |i| state.node_by_id(nid(NodeId(i))).unwrap();
+            for order in [(0..8).rev().collect::<Vec<_>>(), (0..8).collect()] {
+                let mut cache = super::FilterCache::new();
+                for &i in &order {
+                    assert_eq!(
+                        common_filter(&node(i)),
+                        cache.common_filter(&node(i)),
+                        "node {i}, focus {focus:?}"
+                    );
+                }
+            }
+        }
+        let tree = hidden_tree(NodeId(2));
+        let mut cache = super::FilterCache::new();
+        let node = |i| tree.state().node_by_id(nid(NodeId(i))).unwrap();
+        assert_eq!(cache.common_filter(&node(2)), Include);
+        assert_eq!(cache.common_filter(&node(3)), ExcludeSubtree);
+        assert_eq!(cache.common_filter(&node(7)), ExcludeSubtree);
     }
 
     #[test]
